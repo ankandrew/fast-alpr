@@ -11,6 +11,7 @@ import numpy as np
 import onnxruntime as ort
 from fast_plate_ocr import LicensePlateRecognizer
 from fast_plate_ocr.inference.hub import OcrModel
+from fast_plate_ocr.inference.plate_recognizer import PlatePrediction
 
 from fast_alpr.base import BaseOCR, OcrResult
 
@@ -59,24 +60,15 @@ class DefaultOCR(BaseOCR):
             force_download=force_download,
         )
 
-    def predict(self, cropped_plate: np.ndarray) -> OcrResult | None:
-        """
-        Perform OCR on a cropped license plate image.
-
-        Parameters:
-            cropped_plate: The cropped image of the license plate in BGR format.
-
-        Returns:
-            OcrResult: An object containing the recognized text and per-character confidence.
-        """
-        if cropped_plate is None:
-            return None
+    def _prepare_plate(self, cropped_plate: np.ndarray) -> np.ndarray:
         if self.ocr_model.config.image_color_mode == "grayscale":
-            cropped_plate = cv2.cvtColor(cropped_plate, cv2.COLOR_BGR2GRAY)
-        elif self.ocr_model.config.image_color_mode == "rgb":
-            cropped_plate = cv2.cvtColor(cropped_plate, cv2.COLOR_BGR2RGB)
-        prediction = self.ocr_model.run_one(cropped_plate, return_confidence=True)
+            return cv2.cvtColor(cropped_plate, cv2.COLOR_BGR2GRAY)
+        if self.ocr_model.config.image_color_mode == "rgb":
+            return cv2.cvtColor(cropped_plate, cv2.COLOR_BGR2RGB)
+        return cropped_plate
 
+    @staticmethod
+    def _to_ocr_result(prediction: PlatePrediction) -> OcrResult:
         char_probs = prediction.char_probs
         confidence: float | list[float] = (
             0.0 if char_probs is None else [float(x) for x in char_probs.tolist()]
@@ -87,3 +79,46 @@ class DefaultOCR(BaseOCR):
             region=prediction.region,
             region_confidence=prediction.region_prob,
         )
+
+    def predict(self, cropped_plate: np.ndarray) -> OcrResult | None:
+        """
+        Perform OCR on a cropped license plate image.
+
+        Parameters:
+            cropped_plate: The cropped image of the license plate in BGR format.
+
+        Returns:
+            OcrResult: An object containing the recognized text and per-character confidence.
+        """
+        if cropped_plate is None or cropped_plate.size == 0:
+            return None
+        prepared = self._prepare_plate(cropped_plate)
+        prediction = self.ocr_model.run_one(prepared, return_confidence=True)
+        return self._to_ocr_result(prediction)
+
+    def predict_batch(self, cropped_plates: Sequence[np.ndarray]) -> list[OcrResult | None]:
+        """
+        Perform batched OCR on a sequence of cropped license plate images.
+
+        Parameters:
+            cropped_plates: Sequence of cropped license plate images in BGR format.
+
+        Returns:
+            List of OcrResult (or None for empty inputs), aligned with `cropped_plates`.
+        """
+        if not cropped_plates:
+            return []
+        results: list[OcrResult | None] = [None] * len(cropped_plates)
+        valid_indices: list[int] = []
+        prepared_plates: list[np.ndarray] = []
+        for idx, cropped_plate in enumerate(cropped_plates):
+            if cropped_plate is None or cropped_plate.size == 0:
+                continue
+            valid_indices.append(idx)
+            prepared_plates.append(self._prepare_plate(cropped_plate))
+        if not prepared_plates:
+            return results
+        predictions = self.ocr_model.run(prepared_plates, return_confidence=True)
+        for idx, prediction in zip(valid_indices, predictions, strict=True):
+            results[idx] = self._to_ocr_result(prediction)
+        return results

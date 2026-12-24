@@ -3,6 +3,7 @@ Base module.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -32,9 +33,17 @@ class BaseDetector(ABC):
     def predict(self, frame: np.ndarray) -> list[DetectionResult]:
         """Perform detection on the input frame and return a list of detections."""
 
+    def predict_batch(self, frames: Sequence[np.ndarray]) -> list[list[DetectionResult]]:
+        """Perform detection on a sequence of frames and return detections per frame."""
+        return [self.predict(frame) for frame in frames]
+
 
 class BaseOCR(ABC):
     @abstractmethod
     def predict(self, cropped_plate: np.ndarray) -> OcrResult | None:
         """Perform OCR on the cropped plate image and return the recognized text and character
         probabilities."""
+
+    def predict_batch(self, cropped_plates: Sequence[np.ndarray]) -> list[OcrResult | None]:
+        """Perform OCR on a sequence of cropped plate images."""
+        return [self.predict(cropped_plate) for cropped_plate in cropped_plates]

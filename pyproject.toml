@@ -32,16 +32,20 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
-    "Programming Language :: Python :: 3.13"
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
 ]
 dependencies = [
     "fast-plate-ocr>=1.1.0",
-    "open-image-models>=0.5.1",
+    "open-image-models>=0.6.0",
     "opencv-python-headless>=4.9.0.80",
 ]
 
 [project.optional-dependencies]
-onnx = ["onnxruntime>=1.19.2"]
+onnx = [
+    "onnxruntime>=1.19.2,<1.24; python_version < '3.11'",
+    "onnxruntime>=1.19.2; python_version >= '3.11'",
+]
 onnx-gpu = ["onnxruntime-gpu>=1.19.2"]
 onnx-openvino = ["onnxruntime-openvino>=1.19.2"]
 onnx-directml = ["onnxruntime-directml>=1.19.2"]

@@ -64,7 +64,7 @@ class ALPR:
         detector_model: PlateDetectorModel = "yolo-v9-t-384-license-plate-end2end",
         detector_conf_thresh: float = 0.4,
         detector_providers: Sequence[str | tuple[str, dict]] | None = None,
-        detector_sess_options: ort.SessionOptions = None,
+        detector_sess_options: ort.SessionOptions | None = None,
         ocr_model: OcrModel | None = "cct-xs-v2-global-model",
         ocr_device: Literal["cuda", "cpu", "auto"] = "auto",
         ocr_providers: Sequence[str | tuple[str, dict]] | None = None,
@@ -72,6 +72,7 @@ class ALPR:
         ocr_model_path: str | os.PathLike | None = None,
         ocr_config_path: str | os.PathLike | None = None,
         ocr_force_download: bool = False,
+        detector_batch_size: int = 1,
     ) -> None:
         """
         Initialize the ALPR system.
@@ -96,6 +97,8 @@ class ALPR:
             ocr_config_path: Custom config path for the OCR. If None, the default configuration is
                 used.
             ocr_force_download: Whether to force download the OCR model.
+            detector_batch_size: Number of images processed together in each detector call when
+                using `DefaultDetector`.
         """
         # Initialize the detector
         self.detector = detector or DefaultDetector(
@@ -103,6 +106,7 @@ class ALPR:
             conf_thresh=detector_conf_thresh,
             providers=detector_providers,
             sess_options=detector_sess_options,
+            batch_size=detector_batch_size,
         )
 
         # Initialize the OCR
@@ -116,6 +120,22 @@ class ALPR:
             force_download=ocr_force_download,
         )
 
+    @staticmethod
+    def _load_frame(frame: np.ndarray | str) -> np.ndarray:
+        if isinstance(frame, str):
+            img = cv2.imread(frame)
+            if img is None:
+                raise ValueError(f"Failed to load image from path: {frame}")
+            return img
+        return frame
+
+    @staticmethod
+    def _crop_plate(img: np.ndarray, detection: DetectionResult) -> np.ndarray:
+        bbox = detection.bounding_box
+        x1, y1 = max(bbox.x1, 0), max(bbox.y1, 0)
+        x2, y2 = min(bbox.x2, img.shape[1]), min(bbox.y2, img.shape[0])
+        return img[y1:y2, x1:x2]
+
     def predict(self, frame: np.ndarray | str) -> list[ALPRResult]:
         """
         Run plate detection and OCR on an image.
@@ -126,25 +146,52 @@ class ALPR:
         Returns:
             A list of ALPRResult objects, one for each detected plate.
         """
-        if isinstance(frame, str):
-            img_path = frame
-            img = cv2.imread(img_path)
-            if img is None:
-                raise ValueError(f"Failed to load image from path: {img_path}")
-        else:
-            img = frame
-
+        img = self._load_frame(frame)
         plate_detections = self.detector.predict(img)
-        alpr_results: list[ALPRResult] = []
-        for detection in plate_detections:
-            bbox = detection.bounding_box
-            x1, y1 = max(bbox.x1, 0), max(bbox.y1, 0)
-            x2, y2 = min(bbox.x2, img.shape[1]), min(bbox.y2, img.shape[0])
-            cropped_plate = img[y1:y2, x1:x2]
-            ocr_result = self.ocr.predict(cropped_plate)
-            alpr_result = ALPRResult(detection=detection, ocr=ocr_result)
-            alpr_results.append(alpr_result)
-        return alpr_results
+        if not plate_detections:
+            return []
+        crops = [self._crop_plate(img, detection) for detection in plate_detections]
+        if len(crops) == 1:
+            ocr_results: list[OcrResult | None] = [self.ocr.predict(crops[0])]
+        else:
+            ocr_results = self.ocr.predict_batch(crops)
+        return [
+            ALPRResult(detection=detection, ocr=ocr_result)
+            for detection, ocr_result in zip(plate_detections, ocr_results, strict=True)
+        ]
+
+    def predict_batch(self, frames: Sequence[np.ndarray | str]) -> list[list[ALPRResult]]:
+        """
+        Run batched plate detection and OCR on a sequence of images.
+
+        Parameters:
+            frames: Sequence of unprocessed frames (Colors in order: BGR) or image paths.
+
+        Returns:
+            A list of ALPRResult lists, one per input frame.
+        """
+        if not frames:
+            return []
+        images = [self._load_frame(frame) for frame in frames]
+        detections_per_frame = self.detector.predict_batch(images)
+        results: list[list[ALPRResult]] = [[] for _ in images]
+
+        pending: list[tuple[int, DetectionResult]] = []
+        crops: list[np.ndarray] = []
+        for frame_idx, (img, detections) in enumerate(
+            zip(images, detections_per_frame, strict=True)
+        ):
+            for detection in detections:
+                pending.append((frame_idx, detection))
+                crops.append(self._crop_plate(img, detection))
+
+        if not crops:
+            return results
+
+        ocr_results = self.ocr.predict_batch(crops)
+        for (frame_idx, detection), ocr_result in zip(pending, ocr_results, strict=True):
+            results[frame_idx].append(ALPRResult(detection=detection, ocr=ocr_result))
+        return results
 
     def draw_predictions(self, frame: np.ndarray | str) -> DrawPredictionsResult:
         """
