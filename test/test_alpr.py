@@ -2,15 +2,18 @@
 Test ALPR end-to-end.
 """
 
+import warnings
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pytest
 from fast_plate_ocr.inference.hub import OcrModel
+from open_image_models.detection.core.base import BoundingBox
 from open_image_models.detection.core.hub import PlateDetectorModel
 
 from fast_alpr.alpr import ALPR
+from fast_alpr.base import BaseDetector, BaseOCR, DetectionResult, OcrResult
 
 ASSETS_DIR = Path(__file__).resolve().parent.parent / "assets"
 
@@ -101,3 +104,68 @@ def test_draw_predictions(img_path: Path, alpr: ALPR) -> None:
 
     diff_path = cv2.absdiff(drawn_path.image, im)
     assert int(diff_path.sum()) > 0
+
+
+def test_default_detector_no_deprecation_warning() -> None:
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", DeprecationWarning)
+        ALPR(
+            detector_model="yolo-v9-t-384-license-plate-end2end",
+            ocr_model="cct-xs-v2-global-model",
+            detector_batch_size=4,
+        )
+    dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+    assert not dep_warnings, [str(w.message) for w in dep_warnings]
+
+
+def test_predict_batch_matches_single_predict() -> None:
+    img_path = ASSETS_DIR / "test_image.png"
+    im = cv2.imread(str(img_path))
+    assert im is not None, "Failed to load test image"
+    blank = np.zeros_like(im)
+
+    alpr = ALPR(
+        detector_model="yolo-v9-t-384-license-plate-end2end",
+        ocr_model="cct-xs-v2-global-model",
+        detector_batch_size=2,
+    )
+    assert not alpr.predict_batch([])
+
+    single = alpr.predict(im)
+    batched = alpr.predict_batch([im, blank, str(img_path)])
+    assert len(batched) == 3
+    assert len(batched[0]) == len(single)
+    assert not batched[1]
+    assert len(batched[2]) == len(single)
+    assert {r.ocr.text for r in batched[0] if r.ocr is not None} == {
+        r.ocr.text for r in single if r.ocr is not None
+    }
+    assert {r.ocr.text for r in batched[2] if r.ocr is not None} == {
+        r.ocr.text for r in single if r.ocr is not None
+    }
+
+
+def test_predict_batch_fallback_for_custom_components() -> None:
+    class _SingleOnlyDetector(BaseDetector):
+        def predict(self, frame: np.ndarray) -> list[DetectionResult]:
+            if int(frame.sum()) == 0:
+                return []
+            return [
+                DetectionResult(
+                    label="license_plate",
+                    confidence=0.9,
+                    bounding_box=BoundingBox(x1=0, y1=0, x2=10, y2=10),
+                )
+            ]
+
+    class _SingleOnlyOCR(BaseOCR):
+        def predict(self, cropped_plate: np.ndarray) -> OcrResult | None:
+            return OcrResult(text=f"P{int(cropped_plate[0, 0, 0])}", confidence=0.95)
+
+    alpr = ALPR(detector=_SingleOnlyDetector(), ocr=_SingleOnlyOCR())
+    f1 = np.full((20, 20, 3), 7, dtype=np.uint8)
+    f2 = np.zeros((20, 20, 3), dtype=np.uint8)
+    out = alpr.predict_batch([f1, f2])
+    assert len(out) == 2
+    assert len(out[0]) == 1 and out[0][0].ocr is not None and out[0][0].ocr.text == "P7"
+    assert not out[1]
